@@ -751,6 +751,86 @@ mod tests {
         );
     }
 
+    fn to_hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// Byte-level test vectors (also listed in the KIP). Any change to the encoding, the template bodies or the canonical
+    /// execution changes these and must be a new template version.
+    #[test]
+    fn test_vectors() {
+        let end = ScriptPublicKey::from_vec(0, {
+            let mut s = vec![OpData32];
+            s.extend_from_slice(&[0x11; 32]);
+            s.push(OpCheckSig);
+            s
+        });
+        let data = b"kaspa".to_vec();
+        let cases = [
+            (
+                "renew",
+                AutonomousCovenant::new(Template::Renew {
+                    period: 600,
+                    tip: 1_000_000,
+                    data_hash: data_hash(&data),
+                    end_spk: end.clone(),
+                }),
+                data.clone(),
+            ),
+            (
+                "stream",
+                AutonomousCovenant::new(Template::Stream {
+                    period: 600,
+                    amount: 20_000_000,
+                    tip: 1_000_000,
+                    recipient_spk: end.clone(),
+                }),
+                vec![],
+            ),
+            (
+                "release",
+                AutonomousCovenant::new(Template::Release { deadline: 1_000_000, tip: 1_000_000, dest_spk: end.clone() }),
+                vec![],
+            ),
+        ];
+        let outpoint = TransactionOutpoint::new(Hash::from_bytes([0x22; 32]), 0);
+        let mut got = vec![];
+        for (name, cov, data) in cases {
+            let redeem = cov.redeem_script().unwrap();
+            let spk = cov.script_public_key().unwrap();
+            let entry = UtxoEntry::new(100_000_000, spk.clone(), 5_000, false, None);
+            let exec = cov.build_execution(outpoint, &entry, &data).unwrap();
+            println!("{name}: redeem {} ({} bytes)", to_hex(&redeem), redeem.len());
+            println!("{name}: spk {}", to_hex(&spk_bytes(&spk)));
+            println!("{name}: execution id {}", exec.id());
+            got.push((name, to_hex(&spk_bytes(&spk)), exec.id().to_string()));
+        }
+        let expected: [(&str, &str, &str); 3] = TEST_VECTORS;
+        for ((name, spk, id), (en, espk, eid)) in got.iter().zip(expected) {
+            assert_eq!(*name, en);
+            assert_eq!(spk, espk, "{name}: script public key changed");
+            assert_eq!(id, eid, "{name}: execution id changed");
+        }
+    }
+
+    const TEST_VECTORS: [(&str, &str, &str); 3] = [
+        (
+            "renew",
+            "0000aa202c44adfeb02659dc2ecb1593d0464db90abe79e03259e9028e5b793064c2d81587",
+            "eafac94dca1842072d3d9431a13c40496842f54d9bba61ebbae6c0ed646b4616",
+        ),
+        (
+            "stream",
+            "0000aa20086ae328bcfa1967e87e113a1caeee47ed6fa8bcb011fa742cb8fc2c39d8cece87",
+            "2daeb9d5c9d45b3ace74b752fcdadd0ac1e7517e4e789e81a86c3b444860fdbe",
+        ),
+        (
+            "release",
+            "0000aa20b5ee92d914db3ab2e6364c7d0bd094417262bd2ebad2a2333c7b7d7c42fdcafe87",
+            "8eb06ba743a7d6eefbb92a91eee005bbf8a25c99d3402a3b4e8a1d0390d23bd1",
+        ),
+    ];
+
     #[test]
     fn budget_is_small() {
         let data = vec![7u8; 1000];

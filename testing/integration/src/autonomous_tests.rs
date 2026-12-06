@@ -177,3 +177,191 @@ async fn daemon_autonomous_renew_test() {
     drop(client);
     kaspad.shutdown();
 }
+
+/// Creates `value` sompi at `spk` from one mature coinbase output, with `payload` (a registration record), and submits it.
+async fn fund(
+    client: &GrpcClient,
+    funding: &(TransactionOutpoint, UtxoEntry),
+    key: &secp256k1::SecretKey,
+    change: &Address,
+    spk: kaspa_consensus_core::tx::ScriptPublicKey,
+    value: u64,
+    payload: Vec<u8>,
+) -> Transaction {
+    let (outpoint, entry) = funding.clone();
+    let build = |fee: u64| {
+        Transaction::new(
+            TX_VERSION_TOCCATA,
+            vec![TransactionInput::new_with_compute_budget(outpoint, vec![], 0, 0)],
+            vec![
+                TransactionOutput::new(value, spk.clone()),
+                TransactionOutput::new(entry.amount - value - fee, pay_to_address_script(change)),
+            ],
+            0,
+            SUBNETWORK_ID_NATIVE,
+            0,
+            payload.clone(),
+        )
+    };
+    let fee = fee::calc_from_probe(|| {
+        let mut t = build(0);
+        t.inputs[0].signature_script = vec![0; 66];
+        t.inputs[0].compute_commit = ComputeBudget(10).into();
+        t
+    }) * 2;
+    let mut tx =
+        sign_with_multiple_v2(MutableTransaction::with_entries(build(fee), vec![entry.clone()]), &[key.secret_bytes()]).unwrap().tx;
+    tx.inputs[0].compute_commit = ComputeBudget(10).into();
+    tx.finalize();
+    client.submit_transaction((&tx).into(), false).await.unwrap();
+    tx
+}
+
+/// A stream coin paying a recipient every period, a release coin refunding its owner at its deadline (the timeout leg of a
+/// swap), and a second release coin claimed early through its hash-lock manual branch, which the keeper must then leave alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_autonomous_stream_and_release_test() {
+    init_allocator_with_default_settings();
+    kaspa_core::log::try_init_logger("INFO,kaspa_mining=debug");
+
+    let args = Args {
+        simnet: true,
+        unsafe_rpc: true,
+        enable_unsynced_mining: true,
+        disable_upnp: true,
+        utxoindex: true,
+        autonomous: true,
+        ..Default::default()
+    };
+    let mut kaspad = Daemon::new_random_with_args(args, 10);
+    let client = kaspad.start().await;
+    let network = kaspad.network;
+    let new_address = || {
+        let (_sk, pk) = secp256k1::generate_keypair(&mut thread_rng());
+        Address::new(network.into(), Version::PubKey, &pk.x_only_public_key().0.serialize())
+    };
+
+    let (miner_sk, miner_pk) = secp256k1::generate_keypair(&mut thread_rng());
+    let miner = Address::new(network.into(), Version::PubKey, &miner_pk.x_only_public_key().0.serialize());
+    let blank = Address::new(network.into(), Version::PubKey, &[0; 32]);
+    let (recipient, owner, owner2, claimer) = (new_address(), new_address(), new_address(), new_address());
+
+    let maturity = SIMNET_PARAMS.coinbase_maturity();
+    for _ in 0..maturity + 5 {
+        mine(&client, &miner).await;
+    }
+    let utxos = fetch_spendable_utxos(&client, miner.clone(), maturity).await;
+    assert!(utxos.len() >= 3);
+
+    const TIP: u64 = KAS / 100;
+    let start = virtual_daa(&client).await;
+
+    // 1. Stream: 0.2 KAS every 10 DAA score from 1 KAS. Pays 0.2 three times (1.00 -> 0.79 -> 0.58 -> 0.37), then 0.36 at the end.
+    let stream = AutonomousCovenant::new(Template::Stream {
+        period: 10,
+        amount: KAS / 5,
+        tip: TIP,
+        recipient_spk: pay_to_address_script(&recipient),
+    });
+    fund(
+        &client,
+        &utxos[0],
+        &miner_sk,
+        &miner,
+        stream.script_public_key().unwrap(),
+        KAS,
+        stream.registration_payload(0, &[]).unwrap(),
+    )
+    .await;
+
+    // 2 and 3. Release coins with a hash-lock manual branch (anyone with the secret may take the coin before the deadline).
+    let secret = b"the swap secret".to_vec();
+    let manual = kaspa_txscript::script_builder::ScriptBuilder::new()
+        .add_op(kaspa_txscript::opcodes::codes::OpBlake2b)
+        .unwrap()
+        .add_data(&data_hash(&secret))
+        .unwrap()
+        .add_op(kaspa_txscript::opcodes::codes::OpEqual)
+        .unwrap()
+        .drain();
+    let release = |deadline: u64, dest: &Address| {
+        AutonomousCovenant::with_manual_branch(
+            Template::Release { deadline, tip: TIP, dest_spk: pay_to_address_script(dest) },
+            manual.clone(),
+        )
+        .unwrap()
+    };
+    let refund = release(start + 30, &owner);
+    fund(
+        &client,
+        &utxos[1],
+        &miner_sk,
+        &miner,
+        refund.script_public_key().unwrap(),
+        KAS,
+        refund.registration_payload(0, &[]).unwrap(),
+    )
+    .await;
+    let claimed = release(start + 40, &owner2);
+    let claimed_tx = fund(
+        &client,
+        &utxos[2],
+        &miner_sk,
+        &miner,
+        claimed.script_public_key().unwrap(),
+        KAS,
+        claimed.registration_payload(0, &[]).unwrap(),
+    )
+    .await;
+    mine(&client, &blank).await;
+    mine(&client, &blank).await;
+
+    // The counterparty claims coin 3 right away with the secret (the manual branch: <secret> OpTrue <redeem>).
+    let redeem = claimed.redeem_script().unwrap();
+    let sig = kaspa_txscript::script_builder::ScriptBuilder::new()
+        .add_data(&secret)
+        .unwrap()
+        .add_i64(1)
+        .unwrap()
+        .add_data(&redeem)
+        .unwrap()
+        .drain();
+    let claim = Transaction::new(
+        TX_VERSION_TOCCATA,
+        vec![TransactionInput::new_with_compute_budget(TransactionOutpoint::new(claimed_tx.id(), 0), sig, 0, 0)],
+        vec![TransactionOutput::new(KAS - TIP, pay_to_address_script(&claimer))],
+        0,
+        SUBNETWORK_ID_NATIVE,
+        0,
+        vec![],
+    );
+    client.submit_transaction((&claim).into(), false).await.unwrap();
+
+    // From here on, only mining.
+    for _ in 0..80 {
+        mine(&client, &blank).await;
+        if virtual_daa(&client).await > start + 60 && balance(&client, &recipient).await >= KAS - 4 * TIP {
+            break;
+        }
+    }
+
+    let paid: Vec<u64> = {
+        let mut v: Vec<u64> =
+            client.get_utxos_by_addresses(vec![recipient.clone()]).await.unwrap().iter().map(|u| u.utxo_entry.amount).collect();
+        v.sort();
+        v
+    };
+    println!("stream payments: {paid:?}");
+    assert_eq!(paid, vec![KAS / 5, KAS / 5, KAS / 5, KAS - 3 * KAS / 5 - 4 * TIP], "three payments of 0.2 KAS, then the rest");
+    assert_eq!(balance(&client, &owner).await, KAS - TIP, "the unclaimed swap coin refunds itself at its deadline");
+    assert_eq!(balance(&client, &claimer).await, KAS - TIP, "the claim through the manual branch goes through");
+    assert_eq!(balance(&client, &owner2).await, 0, "a claimed coin is never released");
+    for cov in [&stream, &refund, &claimed] {
+        let address = extract_script_pub_key_address(&cov.script_public_key().unwrap(), Prefix::Simnet).unwrap();
+        assert!(client.get_utxos_by_addresses(vec![address]).await.unwrap().is_empty(), "no autonomous coin is left");
+    }
+
+    client.disconnect().await.unwrap();
+    drop(client);
+    kaspad.shutdown();
+}
