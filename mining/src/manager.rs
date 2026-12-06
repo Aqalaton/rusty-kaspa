@@ -1,5 +1,6 @@
 use crate::{
     MempoolCountersSnapshot, MiningCounters, P2pTxCountSample,
+    autonomous::AutonomousKeeper,
     block_template::{builder::BlockTemplateBuilder, errors::BuilderError},
     cache::BlockTemplateCache,
     errors::MiningManagerResult,
@@ -45,6 +46,8 @@ pub struct MiningManager {
     block_template_cache: BlockTemplateCache,
     mempool: RwLock<Mempool>,
     counters: Arc<MiningCounters>,
+    /// Builds and submits due executions of autonomous covenants (draft KIP), when enabled.
+    autonomous: Option<AutonomousKeeper>,
 }
 
 impl MiningManager {
@@ -80,7 +83,51 @@ impl MiningManager {
         let config = Arc::new(config);
         let mempool = RwLock::new(Mempool::new(config.clone(), counters.clone()));
         let block_template_cache = BlockTemplateCache::new(cache_lifetime);
-        Self { config, block_template_cache, mempool, counters }
+        Self { config, block_template_cache, mempool, counters, autonomous: None }
+    }
+
+    /// Turns on the autonomous-covenant keeper.
+    pub fn with_autonomous_keeper(mut self) -> Self {
+        self.autonomous = Some(AutonomousKeeper::new());
+        self
+    }
+
+    pub fn autonomous_keeper(&self) -> Option<&AutonomousKeeper> {
+        self.autonomous.as_ref()
+    }
+
+    /// Lets the keeper learn from a new block, then inserts the executions that are due into the mempool.
+    /// Returns the inserted transactions, for relay.
+    fn run_autonomous_keeper(
+        &self,
+        consensus: &dyn ConsensusApi,
+        block_daa_score: u64,
+        block_transactions: &[Transaction],
+    ) -> Vec<Arc<Transaction>> {
+        let Some(keeper) = self.autonomous.as_ref() else { return vec![] };
+        keeper.observe_block(block_daa_score, block_transactions);
+        let mut inserted = vec![];
+        for due in keeper.due_executions(consensus) {
+            let id = due.transaction.id();
+            match self.validate_and_insert_transaction(
+                consensus,
+                due.transaction,
+                Priority::High,
+                Orphan::Forbidden,
+                RbfPolicy::Forbidden,
+            ) {
+                Ok(insertion) => {
+                    info!("[autonomous] submitted execution {id} of {}", due.outpoint);
+                    inserted.extend(insertion.accepted);
+                }
+                Err(MiningManagerError::MempoolError(RuleError::RejectDuplicate(_) | RuleError::RejectAlreadyAccepted(_))) => {}
+                Err(err) => {
+                    warn!("[autonomous] execution {id} of {} was refused: {err}; forgetting the coin", due.outpoint);
+                    keeper.forget(&due.outpoint);
+                }
+            }
+        }
+        inserted
     }
 
     pub fn get_block_template(&self, consensus: &dyn ConsensusApi, miner_data: &MinerData) -> MiningManagerResult<BlockTemplate> {
@@ -615,7 +662,9 @@ impl MiningManager {
         let unorphaned_transactions = self.mempool.write().handle_new_block_transactions(block_daa_score, block_transactions)?;
 
         // alternate no & write lock on mempool
-        let accepted_transactions = self.validate_and_insert_unorphaned_transactions(consensus, unorphaned_transactions);
+        let mut accepted_transactions = self.validate_and_insert_unorphaned_transactions(consensus, unorphaned_transactions);
+
+        accepted_transactions.extend(self.run_autonomous_keeper(consensus, block_daa_score, block_transactions));
 
         Ok(accepted_transactions)
     }

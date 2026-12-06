@@ -674,7 +674,7 @@ Do you confirm? (y/n)";
 
     let (address_manager, port_mapping_extender_svc) = AddressManager::new(config.clone(), meta_db, tick_service.clone());
 
-    let mining_manager = MiningManagerProxy::new(Arc::new(MiningManager::new_with_extended_config(
+    let mining_manager = MiningManager::new_with_extended_config(
         config.target_time_per_block(),
         false,
         config.block_mass_limits,
@@ -682,7 +682,14 @@ Do you confirm? (y/n)";
         config.ram_scale,
         config.block_template_cache_lifetime,
         mining_counters.clone(),
-    )));
+    );
+    let mining_manager = if args.autonomous {
+        info!("Autonomous covenant keeper enabled (experimental)");
+        mining_manager.with_autonomous_keeper()
+    } else {
+        mining_manager
+    };
+    let mining_manager = MiningManagerProxy::new(Arc::new(mining_manager));
     let mining_monitor =
         Arc::new(MiningMonitor::new(mining_manager.clone(), mining_counters, tx_script_cache_counters.clone(), tick_service.clone()));
 

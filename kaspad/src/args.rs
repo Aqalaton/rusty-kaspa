@@ -56,6 +56,8 @@ pub struct Args {
     pub ua_rule: Vec<String>,
     pub utxoindex: bool,
     pub covenant_index: bool,
+    /// Build and submit due executions of autonomous covenants (draft KIP).
+    pub autonomous: bool,
     pub reset_db: bool,
     #[serde(rename = "outpeers")]
     pub outbound_target: usize,
@@ -113,6 +115,7 @@ impl Default for Args {
             async_threads: num_cpus::get(),
             utxoindex: false,
             covenant_index: false,
+            autonomous: false,
             reset_db: false,
             outbound_target: 8,
             inbound_limit: 128,
@@ -357,6 +360,13 @@ pub fn cli() -> Command {
                 .help("Enable the covenant UTXO index (requires --utxoindex)"),
         )
         .arg(
+            Arg::new("autonomous")
+                .long("autonomous")
+                .env("KASPAD_AUTONOMOUS")
+                .action(ArgAction::SetTrue)
+                .help("Build and submit due executions of autonomous covenants (draft KIP, experimental)"),
+        )
+        .arg(
             Arg::new("max-tracked-addresses")
                 .long("max-tracked-addresses")
                 .env("KASPAD_MAX_TRACKED_ADDRESSES")
@@ -534,6 +544,7 @@ impl Args {
             enable_mainnet_mining: arg_match_unwrap_or::<bool>(&m, "enable-mainnet-mining", defaults.enable_mainnet_mining),
             utxoindex: arg_match_unwrap_or::<bool>(&m, "utxoindex", defaults.utxoindex),
             covenant_index: arg_match_unwrap_or::<bool>(&m, "covenant-index", defaults.covenant_index),
+            autonomous: arg_match_unwrap_or::<bool>(&m, "autonomous", defaults.autonomous),
             testnet: arg_match_unwrap_or::<bool>(&m, "testnet", defaults.testnet),
             testnet_suffix: arg_match_unwrap_or::<u32>(&m, "netsuffix", defaults.testnet_suffix),
             devnet: arg_match_unwrap_or::<bool>(&m, "devnet", defaults.devnet),

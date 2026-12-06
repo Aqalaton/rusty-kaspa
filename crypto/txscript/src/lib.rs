@@ -1,6 +1,7 @@
 #![allow(clippy::arithmetic_side_effects)]
 extern crate alloc;
 extern crate core;
+pub mod autonomous;
 pub mod caches;
 pub mod covenants;
 mod data_stack;

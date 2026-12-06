@@ -5,6 +5,7 @@ use std::{
 
 use mempool::tx::Priority;
 
+pub mod autonomous;
 mod block_template;
 pub(crate) mod cache;
 pub mod errors;
