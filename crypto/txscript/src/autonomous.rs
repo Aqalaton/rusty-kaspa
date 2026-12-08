@@ -25,7 +25,7 @@ use crate::{
 };
 use blake2b_simd::Params;
 use kaspa_consensus_core::{
-    constants::TX_VERSION_TOCCATA,
+    constants::{LOCK_TIME_THRESHOLD, MAX_SOMPI, TX_VERSION_TOCCATA},
     hashing::sighash::SigHashReusedValuesUnsync,
     mass::{ComputeBudget, ScriptUnits},
     subnets::SUBNETWORK_ID_NATIVE,
@@ -100,6 +100,21 @@ impl Template {
         match self {
             Template::Renew { tip, .. } | Template::Stream { tip, .. } | Template::Release { tip, .. } => *tip,
         }
+    }
+
+    /// Parameter ranges every template must satisfy (checked on every decode and before building a script):
+    /// sompi amounts at most `MAX_SOMPI`, so the template's sums (at most `2*amount + tip + DUST_MIN`) cannot overflow;
+    /// a period of at least 1 and a deadline below `LOCK_TIME_THRESHOLD`, so the lock time stays a DAA score, never a time.
+    /// Parameters come from untrusted transactions, so a violation is an error, never a panic.
+    pub fn check(&self) -> AutonomousResult<()> {
+        let ok = match self {
+            Template::Renew { period, tip, .. } => (1..LOCK_TIME_THRESHOLD).contains(period) && *tip <= MAX_SOMPI,
+            Template::Stream { period, amount, tip, .. } => {
+                (1..LOCK_TIME_THRESHOLD).contains(period) && *amount <= MAX_SOMPI && *tip <= MAX_SOMPI
+            }
+            Template::Release { deadline, tip, .. } => *deadline < LOCK_TIME_THRESHOLD && *tip <= MAX_SOMPI,
+        };
+        if ok { Ok(()) } else { Err(AutonomousError::BadParams) }
     }
 }
 
@@ -229,6 +244,7 @@ impl AutonomousCovenant {
         if !r.0.is_empty() {
             return Err(AutonomousError::BadParams);
         }
+        t.check()?;
         Ok(t)
     }
 
@@ -249,6 +265,10 @@ impl AutonomousCovenant {
         i64::try_from(v).map_err(|_| AutonomousError::BadParams)
     }
 
+    fn sum(parts: &[u64]) -> AutonomousResult<u64> {
+        parts.iter().try_fold(0u64, |a, b| a.checked_add(*b)).ok_or(AutonomousError::BadParams)
+    }
+
     fn add_body(&self, b: &mut ScriptBuilder) -> AutonomousResult<()> {
         // One input only: the coin itself.
         b.add_op(OpTxInputCount)?.add_i64(1)?.add_op(OpNumEqualVerify)?;
@@ -262,7 +282,7 @@ impl AutonomousCovenant {
                 // single output worth v - tip
                 b.add_op(OpTxOutputCount)?.add_i64(1)?.add_op(OpNumEqualVerify)?;
                 b.add_i64(0)?.add_op(OpTxInputAmount)?.add_i64(Self::num(*tip)?)?.add_op(OpSub)?;
-                b.add_op(OpDup)?.add_i64(Self::num(tip + DUST_MIN)?)?.add_op(OpGreaterThanOrEqual)?;
+                b.add_op(OpDup)?.add_i64(Self::num(Self::sum(&[*tip, DUST_MIN])?)?)?.add_op(OpGreaterThanOrEqual)?;
                 b.add_op(OpIf)?;
                 // continue: same script
                 b.add_i64(0)?.add_op(OpTxOutputSpk)?.add_i64(0)?.add_op(OpTxInputSpk)?.add_op(OpEqualVerify)?;
@@ -278,8 +298,8 @@ impl AutonomousCovenant {
                 // output 0 always pays the recipient
                 b.add_i64(0)?.add_op(OpTxOutputSpk)?.add_data(&spk_bytes(recipient_spk))?.add_op(OpEqualVerify)?;
                 // rest = v - amount - tip
-                b.add_i64(0)?.add_op(OpTxInputAmount)?.add_i64(Self::num(amount + tip)?)?.add_op(OpSub)?;
-                b.add_op(OpDup)?.add_i64(Self::num(amount + DUST_MIN)?)?.add_op(OpGreaterThanOrEqual)?;
+                b.add_i64(0)?.add_op(OpTxInputAmount)?.add_i64(Self::num(Self::sum(&[*amount, *tip])?)?)?.add_op(OpSub)?;
+                b.add_op(OpDup)?.add_i64(Self::num(Self::sum(&[*amount, DUST_MIN])?)?)?.add_op(OpGreaterThanOrEqual)?;
                 b.add_op(OpIf)?;
                 // continue: [amount to recipient, rest to the same script]
                 b.add_op(OpTxOutputCount)?.add_i64(2)?.add_op(OpNumEqualVerify)?;
@@ -306,6 +326,7 @@ impl AutonomousCovenant {
     }
 
     pub fn redeem_script(&self) -> AutonomousResult<Vec<u8>> {
+        self.template.check()?;
         let mut s = self.prefix()?;
         s.extend_from_slice(&self.manual_branch);
         s.extend_from_slice(&self.suffix()?);
@@ -348,8 +369,10 @@ impl AutonomousCovenant {
     /// Index of the successor output created by an execution of a coin worth `value`, if the coin continues.
     pub fn successor_index(&self, value: u64) -> Option<u32> {
         match &self.template {
-            Template::Renew { tip, .. } => (value >= 2 * tip + DUST_MIN).then_some(0),
-            Template::Stream { amount, tip, .. } => (value >= 2 * amount + tip + DUST_MIN).then_some(1),
+            Template::Renew { tip, .. } => (value >= tip.saturating_mul(2).saturating_add(DUST_MIN)).then_some(0),
+            Template::Stream { amount, tip, .. } => {
+                (value >= amount.saturating_mul(2).saturating_add(*tip).saturating_add(DUST_MIN)).then_some(1)
+            }
             Template::Release { .. } => None,
         }
     }
@@ -710,6 +733,53 @@ mod tests {
         assert!(
             AutonomousCovenant::with_manual_branch(Template::Release { deadline: 9, tip: 1, dest_spk: spk(2) }, vec![OpIf]).is_err()
         );
+    }
+
+    #[test]
+    fn hostile_parameters_are_refused_not_panicked_on() {
+        // a marker as an attacker would write it, bypassing the constructors
+        let marker = |template: u8, words: &[u64]| {
+            let mut m = MARKER.to_vec();
+            m.extend_from_slice(&[template, TEMPLATE_VERSION]);
+            for w in words {
+                m.extend_from_slice(&w.to_le_bytes());
+            }
+            if template == TEMPLATE_RENEW {
+                m.extend_from_slice(&[7; 32]);
+            }
+            put_spk(&mut m, &spk(1));
+            ScriptBuilder::new().add_data(&m).unwrap().drain()
+        };
+        let hostile = [
+            marker(TEMPLATE_STREAM, &[1, u64::MAX, 1]), // amount + tip overflowed and crashed the keeper
+            marker(TEMPLATE_STREAM, &[1, 1, u64::MAX]),
+            marker(TEMPLATE_STREAM, &[1, MAX_SOMPI + 1, 1]),
+            marker(TEMPLATE_STREAM, &[0, 1, 1]),
+            marker(TEMPLATE_RENEW, &[1, u64::MAX]),
+            marker(TEMPLATE_RENEW, &[LOCK_TIME_THRESHOLD, 1]),
+            marker(TEMPLATE_RELEASE, &[LOCK_TIME_THRESHOLD, 1]), // a deadline the lock time would read as a time
+            marker(TEMPLATE_RELEASE, &[1, u64::MAX]),
+        ];
+        for redeem in hostile {
+            assert_eq!(AutonomousCovenant::from_redeem_script(&redeem), Err(AutonomousError::BadParams));
+            let mut payload = REGISTRATION_TAG.to_vec();
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(&(redeem.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&redeem);
+            assert!(parse_registration(&payload).is_none());
+        }
+        // the largest legal values still build and round-trip
+        let max = AutonomousCovenant::new(Template::Stream {
+            period: LOCK_TIME_THRESHOLD - 1,
+            amount: MAX_SOMPI,
+            tip: MAX_SOMPI,
+            recipient_spk: spk(1),
+        });
+        assert_eq!(AutonomousCovenant::from_redeem_script(&max.redeem_script().unwrap()).unwrap(), max);
+        assert_eq!(max.successor_index(u64::MAX), Some(1));
+        // and the constructors' scripts refuse what decoding refuses
+        let bad = AutonomousCovenant::new(Template::Release { deadline: LOCK_TIME_THRESHOLD, tip: 1, dest_spk: spk(2) });
+        assert_eq!(bad.redeem_script(), Err(AutonomousError::BadParams));
     }
 
     #[test]
