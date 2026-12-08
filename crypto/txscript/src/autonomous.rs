@@ -25,7 +25,7 @@ use crate::{
 };
 use blake2b_simd::Params;
 use kaspa_consensus_core::{
-    constants::{LOCK_TIME_THRESHOLD, MAX_SOMPI, TX_VERSION_TOCCATA},
+    constants::{LOCK_TIME_THRESHOLD, MAX_SOMPI, SEQUENCE_LOCK_TIME_MASK, TX_VERSION_TOCCATA},
     hashing::sighash::SigHashReusedValuesUnsync,
     mass::{ComputeBudget, ScriptUnits},
     subnets::SUBNETWORK_ID_NATIVE,
@@ -104,13 +104,14 @@ impl Template {
 
     /// Parameter ranges every template must satisfy (checked on every decode and before building a script):
     /// sompi amounts at most `MAX_SOMPI`, so the template's sums (at most `2*amount + tip + DUST_MIN`) cannot overflow;
-    /// a period of at least 1 and a deadline below `LOCK_TIME_THRESHOLD`, so the lock time stays a DAA score, never a time.
+    /// a period from 1 to `SEQUENCE_LOCK_TIME_MASK`, the largest relative lock an input's sequence can carry;
+    /// a deadline below `LOCK_TIME_THRESHOLD`, so the lock time stays a DAA score, never a time.
     /// Parameters come from untrusted transactions, so a violation is an error, never a panic.
     pub fn check(&self) -> AutonomousResult<()> {
         let ok = match self {
-            Template::Renew { period, tip, .. } => (1..LOCK_TIME_THRESHOLD).contains(period) && *tip <= MAX_SOMPI,
+            Template::Renew { period, tip, .. } => (1..=SEQUENCE_LOCK_TIME_MASK).contains(period) && *tip <= MAX_SOMPI,
             Template::Stream { period, amount, tip, .. } => {
-                (1..LOCK_TIME_THRESHOLD).contains(period) && *amount <= MAX_SOMPI && *tip <= MAX_SOMPI
+                (1..=SEQUENCE_LOCK_TIME_MASK).contains(period) && *amount <= MAX_SOMPI && *tip <= MAX_SOMPI
             }
             Template::Release { deadline, tip, .. } => *deadline < LOCK_TIME_THRESHOLD && *tip <= MAX_SOMPI,
         };
@@ -274,8 +275,9 @@ impl AutonomousCovenant {
         b.add_op(OpTxInputCount)?.add_i64(1)?.add_op(OpNumEqualVerify)?;
         match &self.template {
             Template::Renew { period, tip, data_hash, end_spk } => {
-                // lock_time >= coin's DAA score + period
-                b.add_i64(0)?.add_op(OpTxInputDaaScore)?.add_i64(Self::num(*period)?)?.add_op(OpAdd)?.add_op(OpCheckLockTimeVerify)?;
+                // relative lock: the input's sequence is at least `period`, so consensus admits the execution only once the coin
+                // is `period` DAA score old (the execution's fields do not depend on the coin's DAA score)
+                b.add_sequence(*period)?.add_op(OpCheckSequenceVerify)?;
                 // blake2b(payload) == data_hash
                 b.add_i64(0)?.add_op(OpTxPayloadLen)?.add_op(OpTxPayloadSubstr)?.add_op(OpBlake2b)?;
                 b.add_data(data_hash)?.add_op(OpEqualVerify)?;
@@ -293,7 +295,7 @@ impl AutonomousCovenant {
                 b.add_i64(0)?.add_op(OpTxOutputAmount)?.add_op(OpNumEqual)?;
             }
             Template::Stream { period, amount, tip, recipient_spk } => {
-                b.add_i64(0)?.add_op(OpTxInputDaaScore)?.add_i64(Self::num(*period)?)?.add_op(OpAdd)?.add_op(OpCheckLockTimeVerify)?;
+                b.add_sequence(*period)?.add_op(OpCheckSequenceVerify)?;
                 b.add_op(OpTxPayloadLen)?.add_i64(0)?.add_op(OpNumEqualVerify)?;
                 // output 0 always pays the recipient
                 b.add_i64(0)?.add_op(OpTxOutputSpk)?.add_data(&spk_bytes(recipient_spk))?.add_op(OpEqualVerify)?;
@@ -314,6 +316,7 @@ impl AutonomousCovenant {
                 b.add_op(OpEndIf)?;
             }
             Template::Release { deadline, tip, dest_spk } => {
+                // absolute lock: the deadline is a DAA score, not an age
                 b.add_i64(Self::num(*deadline)?)?.add_op(OpCheckLockTimeVerify)?;
                 b.add_op(OpTxPayloadLen)?.add_i64(0)?.add_op(OpNumEqualVerify)?;
                 b.add_op(OpTxOutputCount)?.add_i64(1)?.add_op(OpNumEqualVerify)?;
@@ -357,12 +360,23 @@ impl AutonomousCovenant {
         AutonomousCovenant::with_manual_branch(probe.template, manual)
     }
 
-    /// The execution's lock time: the earliest DAA score the script accepts. Consensus admits the execution in blocks whose
-    /// DAA score is strictly greater than this.
+    /// The first DAA score at which consensus (and the mempool, at the virtual DAA score) admits the execution.
+    /// `Renew` and `Stream` carry a relative lock of `period`: valid once the DAA score reaches the coin's DAA score + `period`.
+    /// `Release` carries the lock time `deadline`: valid once the DAA score is above it.
     pub fn due_daa_score(&self, coin_daa_score: u64) -> u64 {
         match &self.template {
             Template::Renew { period, .. } | Template::Stream { period, .. } => coin_daa_score.saturating_add(*period),
-            Template::Release { deadline, .. } => *deadline,
+            Template::Release { deadline, .. } => deadline.saturating_add(1),
+        }
+    }
+
+    /// The execution's input sequence and lock time. `Renew` and `Stream`: sequence `period` (a relative lock), lock time 0.
+    /// `Release`: sequence 0, lock time `deadline`. Neither depends on the coin's DAA score, so the execution's id is fixed from
+    /// the moment the coin exists.
+    pub fn locks(&self) -> (u64, u64) {
+        match &self.template {
+            Template::Renew { period, .. } | Template::Stream { period, .. } => (*period, 0),
+            Template::Release { deadline, .. } => (0, *deadline),
         }
     }
 
@@ -409,8 +423,9 @@ impl AutonomousCovenant {
 
     /// Builds the canonical execution of the coin `outpoint`/`entry`. `data` is the `Renew` payload (ignored otherwise).
     ///
-    /// Every field is fixed by the coin: version 1, one input with sequence 0 and the smallest compute budget covering the script,
-    /// the template's outputs, lock time = due score, native subnetwork, no gas, and the payload. The execution is checked against
+    /// Every field is fixed by the coin: the Toccata version, one input with the template's sequence (see [`Self::locks`]) and the
+    /// smallest compute budget covering the script, the template's outputs, the template's lock time, native subnetwork, no gas,
+    /// and the payload. The coin's DAA score is not used: it decides only when the execution becomes valid. The execution is checked against
     /// the coin's own script before it is returned.
     pub fn build_execution(&self, outpoint: TransactionOutpoint, entry: &UtxoEntry, data: &[u8]) -> AutonomousResult<Transaction> {
         let payload = match &self.template {
@@ -423,12 +438,12 @@ impl AutonomousCovenant {
             _ => vec![],
         };
         let outputs = self.outputs(entry.amount, &entry.script_public_key)?;
-        let lock_time = self.due_daa_score(entry.block_daa_score);
+        let (sequence, lock_time) = self.locks();
         let sig = self.signature_script()?;
         let make = |budget: u16| {
             Transaction::new(
                 TX_VERSION_TOCCATA,
-                vec![TransactionInput::new_with_compute_budget(outpoint, sig.clone(), 0, budget)],
+                vec![TransactionInput::new_with_compute_budget(outpoint, sig.clone(), sequence, budget)],
                 outputs.clone(),
                 lock_time,
                 SUBNETWORK_ID_NATIVE,
@@ -617,24 +632,28 @@ mod tests {
         let cov = renew(&data);
         let (op, entry) = coin(&cov, 5 * KAS, 1000);
         let tx = cov.build_execution(op, &entry, &data).unwrap();
-        assert_eq!(tx.lock_time, 1600);
+        assert_eq!((tx.inputs[0].sequence, tx.lock_time), (600, 0));
+        assert_eq!(cov.due_daa_score(entry.block_daa_score), 1600);
         assert_eq!(tx.outputs.len(), 1);
         assert_eq!(tx.outputs[0].value, 5 * KAS - KAS / 100);
         assert_eq!(tx.outputs[0].script_public_key, entry.script_public_key);
         check(&tx, &entry).unwrap();
 
-        // the same coin always gives the same transaction
+        // the same coin always gives the same transaction, whatever DAA score it was accepted at (a reorg can move it)
         assert_eq!(cov.build_execution(op, &entry, &data).unwrap().id(), tx.id());
+        let moved = UtxoEntry::new(entry.amount, entry.script_public_key.clone(), 1001, false, None);
+        assert_eq!(cov.build_execution(op, &moved, &data).unwrap().id(), tx.id());
 
-        // wrong data, early lock time, a bigger fee, a redirected output, an extra output
+        // wrong data, a shorter relative lock, a disabled relative lock, a bigger fee, a redirected output, an extra output
         assert!(cov.build_execution(op, &entry, b"other").is_err());
         assert!(check(&tamper(&tx, |t| t.payload = b"other".to_vec()), &entry).is_err());
-        assert!(check(&tamper(&tx, |t| t.lock_time = 1599), &entry).is_err());
+        assert!(check(&tamper(&tx, |t| t.inputs[0].sequence = 599), &entry).is_err());
+        assert!(check(&tamper(&tx, |t| t.inputs[0].sequence = 600 | (1 << 63)), &entry).is_err());
         assert!(check(&tamper(&tx, |t| t.outputs[0].value -= 1), &entry).is_err());
         assert!(check(&tamper(&tx, |t| t.outputs[0].script_public_key = spk(1)), &entry).is_err());
         assert!(check(&tamper(&tx, |t| t.outputs.push(TransactionOutput::new(1, spk(1)))), &entry).is_err());
-        // a later lock time is fine for the script (consensus decides when it is final)
-        check(&tamper(&tx, |t| t.lock_time = 1700), &entry).unwrap();
+        // a longer relative lock is fine for the script (consensus decides when it is valid)
+        check(&tamper(&tx, |t| t.inputs[0].sequence = 700), &entry).unwrap();
     }
 
     #[test]
@@ -667,6 +686,8 @@ mod tests {
         assert_eq!(tx.outputs[0].value, amount);
         assert_eq!(tx.outputs[1].value, 10 * KAS - amount - tip);
         check(&tx, &entry).unwrap();
+        assert_eq!((tx.inputs[0].sequence, tx.lock_time), (100, 0));
+        assert!(check(&tamper(&tx, |t| t.inputs[0].sequence = 99), &entry).is_err());
         assert!(check(&tamper(&tx, |t| t.outputs[0].value = 2 * amount), &entry).is_err());
         assert!(check(&tamper(&tx, |t| t.outputs.swap(0, 1)), &entry).is_err());
         assert!(check(&tamper(&tx, |t| t.payload = vec![1]), &entry).is_err());
@@ -689,7 +710,8 @@ mod tests {
                 .unwrap();
         let (op, entry) = coin(&cov, 3 * KAS, 10);
         let tx = cov.build_execution(op, &entry, &[]).unwrap();
-        assert_eq!(tx.lock_time, 5000);
+        assert_eq!((tx.inputs[0].sequence, tx.lock_time), (0, 5000));
+        assert_eq!(cov.due_daa_score(entry.block_daa_score), 5001);
         check(&tx, &entry).unwrap();
         assert!(check(&tamper(&tx, |t| t.lock_time = 4999), &entry).is_err());
 
@@ -757,6 +779,8 @@ mod tests {
             marker(TEMPLATE_STREAM, &[0, 1, 1]),
             marker(TEMPLATE_RENEW, &[1, u64::MAX]),
             marker(TEMPLATE_RENEW, &[LOCK_TIME_THRESHOLD, 1]),
+            marker(TEMPLATE_RENEW, &[SEQUENCE_LOCK_TIME_MASK + 1, 1]), // a period no relative lock can carry
+            marker(TEMPLATE_STREAM, &[SEQUENCE_LOCK_TIME_MASK + 1, 1, 1]),
             marker(TEMPLATE_RELEASE, &[LOCK_TIME_THRESHOLD, 1]), // a deadline the lock time would read as a time
             marker(TEMPLATE_RELEASE, &[1, u64::MAX]),
         ];
@@ -770,7 +794,7 @@ mod tests {
         }
         // the largest legal values still build and round-trip
         let max = AutonomousCovenant::new(Template::Stream {
-            period: LOCK_TIME_THRESHOLD - 1,
+            period: SEQUENCE_LOCK_TIME_MASK,
             amount: MAX_SOMPI,
             tip: MAX_SOMPI,
             recipient_spk: spk(1),
@@ -886,13 +910,13 @@ mod tests {
     const TEST_VECTORS: [(&str, &str, &str); 3] = [
         (
             "renew",
-            "0000aa202c44adfeb02659dc2ecb1593d0464db90abe79e03259e9028e5b793064c2d81587",
-            "eafac94dca1842072d3d9431a13c40496842f54d9bba61ebbae6c0ed646b4616",
+            "0000aa20bde81a625c0750dab3f0dc22e0507d3a3b93096b038bcf8122fafe852a74641187",
+            "33d029fb52ad33036f445c3c4d38dc106ca1d680c9a58bac165e93e7f000452a",
         ),
         (
             "stream",
-            "0000aa20086ae328bcfa1967e87e113a1caeee47ed6fa8bcb011fa742cb8fc2c39d8cece87",
-            "2daeb9d5c9d45b3ace74b752fcdadd0ac1e7517e4e789e81a86c3b444860fdbe",
+            "0000aa20915c938707ca3ee9b17594b7c6bbc09da7a70321fd239408a24b9cea2172b4f587",
+            "349a728cad5fe3269c43a7a32138f154079ff89542a53c419f432f2af894d166",
         ),
         (
             "release",

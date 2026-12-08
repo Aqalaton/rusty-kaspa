@@ -38,7 +38,7 @@ pub struct KeeperEntry {
     pub data: Vec<u8>,
     /// Virtual DAA score from which the keeper looks at this coin again.
     pub check_at: u64,
-    /// The coin's due score, once known from its UTXO entry.
+    /// The first DAA score at which the coin's execution is valid, once known from its UTXO entry.
     pub due: Option<u64>,
     /// Executions submitted so far.
     pub submissions: u32,
@@ -138,7 +138,7 @@ impl AutonomousKeeper {
     /// Looks at the coins whose check time has come and returns the executions that are due now.
     ///
     /// For each coin: read it from the virtual UTXO set (gone means spent: forget it); if its due score has passed, build the
-    /// execution and look again after [`RESUBMIT_AFTER`]; otherwise look again just after its due score.
+    /// execution and look again after [`RESUBMIT_AFTER`]; otherwise look again at its due score.
     pub fn due_executions(&self, consensus: &dyn ConsensusApi) -> Vec<DueExecution> {
         let virtual_daa = consensus.get_virtual_daa_score();
         let candidates: Vec<KeeperEntry> = {
@@ -168,12 +168,12 @@ impl AutonomousKeeper {
             }
             let entry = probe.entries[0].clone().expect("populated");
             let due = e.covenant.due_daa_score(entry.block_daa_score);
-            if virtual_daa <= due {
+            if virtual_daa < due {
                 let mut r = self.registry.lock();
                 if let Some(x) = r.entries.get_mut(&e.outpoint) {
                     x.due = Some(due);
                 }
-                r.schedule(e.outpoint, due.saturating_add(1));
+                r.schedule(e.outpoint, due);
                 continue;
             }
             match e.covenant.build_execution(e.outpoint, &entry, &e.data) {
